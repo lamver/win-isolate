@@ -1,0 +1,59 @@
+# Настраиваемые значения вынесены в .env (см. README, раздел «Настройки»).
+services:
+  # Шлюз AmneziaWG с kill-switch: владеет сетевым namespace,
+  # windows подключается к нему через network_mode и в интернет выходит только через awg0.
+  awg-gw:
+    build:
+      context: ./awg-gw
+      args:
+        AWG_GO_REF: ${AWG_GO_REF:-master}
+        AWG_TOOLS_REF: ${AWG_TOOLS_REF:-master}
+        GO_VERSION: ${GO_VERSION:-1.25}
+        ALPINE_VERSION: ${ALPINE_VERSION:-3.22}
+    image: local/awg-gw
+    container_name: awg-gw
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.ip_forward=1
+    environment:
+      AWG_CONFIG: /config/awg0.conf
+      AWG_DNS: ${AWG_DNS:-}
+    volumes:
+      - ${AWG_CONF_FILE:-./amnezia/awg0.conf}:/config/awg0.conf:ro
+    # порты публикуются на шлюзе, т.к. windows живёт в его сети
+    ports:
+      - ${WEB_PORT:-8006}:8006
+      - ${RDP_PORT:-3390}:3389/tcp
+      - ${RDP_PORT:-3390}:3389/udp
+    restart: always
+
+  windows:
+    image: dockurr/windows
+    container_name: windows
+    network_mode: "service:awg-gw"
+    depends_on:
+      awg-gw:
+        condition: service_healthy
+        restart: true
+    environment:
+      VERSION: ${WIN_VERSION:-11}
+      RAM_SIZE: ${RAM_SIZE:-8G}
+      CPU_CORES: ${CPU_CORES:-4}
+      DISK_SIZE: ${DISK_SIZE:-128G}
+      REGION: ${REGION:-ru-KZ}
+      KEYBOARD: ${KEYBOARD:-ru-RU}
+      COMMAND: 'tzutil /s "West Asia Standard Time" && reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU" /v NoAutoUpdate /t REG_DWORD /d 1 /f && sc config wuauserv start= disabled && net stop wuauserv'
+    devices:
+      - /dev/kvm
+      - /dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - ${STORAGE_DIR:-./windows}:/storage
+      - ${DATA_DIR:?укажи DATA_DIR в .env}:/data
+      - ${ISO_FILE:?укажи ISO_FILE в .env}:/custom.iso
+    restart: always
+    stop_grace_period: 2m

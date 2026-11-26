@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# Kill-switch шлюз: весь исходящий трафик сетевого namespace (и контейнеров,
+# подключённых через network_mode: service:vpn-gw) идёт только через туннель.
+# Наружу через eth0 разрешены только пакеты до VPN-сервера
+# и ответы на входящие соединения (проброшенные порты).
+#
+# GW_PROTOCOL=awg   — AmneziaWG, конфиг /config/awg0.conf, интерфейс awg0
+# GW_PROTOCOL=vless — VLESS через sing-box (TUN), ссылка в VLESS_URI
+#                     или свой конфиг /config/sing-box.json, интерфейс tun0
+set -euo pipefail
+
+PROTO="${GW_PROTOCOL:-awg}"
+CONFIG_DIR="${CONFIG_DIR:-/config}"
+WORKDIR=/run/gw
+RT_TABLE=51820
+
+log() { echo "[vpn-gw] $*"; }
+die() { echo "[vpn-gw] ERROR: $*" >&2; exit 1; }
+
+mkdir -p "$WORKDIR"; chmod 700 "$WORKDIR"
+umask 077
+
+getval() { # getval <key> <file> -> значение первого вхождения key = value, без пробелов
+  awk -v k="$1" '{ kk=$0; sub(/=.*/,"",kk); gsub(/[ \t]/,"",kk) }
+                 tolower(kk)==k { v=$0; sub(/^[^=]*=/,"",v); gsub(/[ \t]/,"",v); print v; exit }' "$2"
+}
+
+resolve4() { # resolve4 <host> -> IPv4
+  if [[ "$1" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then echo "$1"; return; fi
+  local ip
+  ip="$(dig +short A "$1" | grep -E '^[0-9]+(\.[0-9]+){3}$' | head -n1 || true)"
+  [ -n "$ip" ] || die "не удалось разрезолвить $1"
+  echo "$ip"
+}
+
+# --- подготовка конфига протокола ----------------------------------------------
+# Результат: IFACE, EP_IP, EP_PORT, EP_PROTO (udp/tcp), CONF_DNS
+# Endpoint резолвится ДО включения kill-switch (после него DNS вне туннеля закрыт).
+case "$PROTO" in
+  awg)
+    SRC_CONF="${AWG_CONFIG:-$CONFIG_DIR/awg0.conf}"
+    [ -r "$SRC_CONF" ] || die "конфиг $SRC_CONF не найден"
+    IFACE=awg0
+    CONF="$WORKDIR/$IFACE.conf"
+    tr -d '\r' < "$SRC_CONF" > "$WORKDIR/src.conf"
+
+    ENDPOINT="$(getval endpoint "$WORKDIR/src.conf")"
+    [ -n "$ENDPOINT" ] || die "в конфиге нет Endpoint"
+    EP_HOST="${ENDPOINT%:*}"
+    EP_PORT="${ENDPOINT##*:}"
+    [[ "$EP_PORT" =~ ^[0-9]+$ ]] || die "не удалось разобрать порт Endpoint: $ENDPOINT"
+    EP_IP="$(resolve4 "$EP_HOST")"
+    EP_PROTO=udp
+    CONF_DNS="$(getval dns "$WORKDIR/src.conf")"
+
+    # Рабочая копия: без DNS (resolvconf в контейнере нет), Endpoint уже IP,
+    # Table = off — маршрутизацию настраиваем сами (см. ниже).
+    awk -v ep="$EP_IP:$EP_PORT" '
+      { kk=$0; sub(/=.*/,"",kk); gsub(/[ \t]/,"",kk); kk=tolower(kk) }
+      kk=="dns" || kk=="table" { next }
+      kk=="endpoint"           { print "Endpoint = " ep; next }
+      { print }
+      tolower($0) ~ /^[ \t]*\[interface\][ \t]*$/ { print "Table = off" }
+    ' "$WORKDIR/src.conf" > "$CONF"
+    rm -f "$WORKDIR/src.conf"
+    ;;
+
+  vless)
+    # shellcheck source=vless-config.sh
+    source /usr/local/bin/vless-config.sh
+    IFACE=tun0
+    CONF="$WORKDIR/sing-box.json"
+    EP_PROTO=tcp
+    CONF_DNS=""
+    CUSTOM="$CONFIG_DIR/sing-box.json"
+
+    if [ -n "${VLESS_URI:-}" ]; then
+      vless_parse "$VLESS_URI"
+      EP_HOST="$V_HOST"; EP_PORT="$V_PORT"
+      EP_IP="$(resolve4 "$EP_HOST")"
+      singbox_config "$(vless_outbound "$EP_IP")" "$IFACE" > "$CONF"
+      log "vless: ${V_NAME:-без имени}, type=${Q[type]:-tcp}, security=${Q[security]:-none}"
+    elif [ -r "$CUSTOM" ]; then
+      # Свой конфиг: берём первый vless outbound, подменяем server на IP,
+      # TUN-inbound принудительно без auto_route и с нашим именем интерфейса.
+      EP_HOST="$(jq -r '[.outbounds[] | select(.type=="vless")][0].server // empty' "$CUSTOM")"
+      EP_PORT="$(jq -r '[.outbounds[] | select(.type=="vless")][0].server_port // empty' "$CUSTOM")"
+      [ -n "$EP_HOST" ] && [ -n "$EP_PORT" ] || die "в $CUSTOM нет vless outbound с server/server_port"
+      jq -e '[.inbounds[]? | select(.type=="tun")] | length == 1' "$CUSTOM" >/dev/null \
+        || die "в $CUSTOM должен быть ровно один inbound типа tun"
+      EP_IP="$(resolve4 "$EP_HOST")"
+      jq --arg ip "$EP_IP" --arg tun "$IFACE" '
+        (.outbounds | map(.type == "vless") | index(true)) as $i
+        | .outbounds[$i].server = $ip
+        | (.inbounds[] | select(.type=="tun")) |= (.interface_name = $tun | .auto_route = false
+                                                   | del(.auto_redirect, .strict_route))
+      ' "$CUSTOM" > "$CONF"
+      log "vless: свой конфиг $CUSTOM"
+    else
+      die "для GW_PROTOCOL=vless задай VLESS_URI или положи $CUSTOM"
+    fi
+    sing-box check -c "$CONF" || die "sing-box check: конфиг невалиден"
+    ;;
+
+  *) die "неизвестный GW_PROTOCOL=$PROTO (нужен awg или vless)" ;;
+esac
+log "protocol: $PROTO, endpoint: ${EP_HOST} -> $EP_IP:$EP_PORT/$EP_PROTO"
+
+# DNS: из GW_DNS, иначе из DNS= конфига AmneziaWG, иначе 1.1.1.1
+DNS_SERVERS="${GW_DNS:-${CONF_DNS:-1.1.1.1}}"
+
+ETH="$(ip -4 route show default | awk '{print $5; exit}')"
+GW="$(ip -4 route show default | awk '{print $3; exit}')"
+[ -n "$ETH" ] && [ -n "$GW" ] || die "не найден default route"
+log "uplink: $ETH via $GW"
+
+# --- firewall (IPv4) ----------------------------------------------------------
+iptables -F; iptables -X
+iptables -P INPUT ACCEPT
+iptables -P OUTPUT DROP
+iptables -P FORWARD DROP
+
+# Входящие: из туннеля AmneziaWG новые соединения не принимаем, остальное
+# (проброшенные с хоста порты) — да. Для sing-box tun0 — его собственный стек.
+[ "$PROTO" = awg ] && iptables -A INPUT -i "$IFACE" -m conntrack --ctstate NEW,INVALID -j DROP
+
+# Исходящие из самого namespace (процессы контейнеров windows и vpn-gw)
+iptables -A OUTPUT -o lo -d 127.0.0.11 -j DROP          # встроенный DNS Docker = утечка мимо туннеля
+iptables -A OUTPUT -o lo -j ACCEPT
+iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A OUTPUT -o "$IFACE" -j ACCEPT
+iptables -A OUTPUT -o "$ETH" -d "$EP_IP" -p "$EP_PROTO" --dport "$EP_PORT" -j ACCEPT
+iptables -A OUTPUT ! -o "$ETH" -j ACCEPT                  # мост/tap к VM внутри контейнера windows
+# всё прочее через eth0 -> DROP (policy)
+
+# Форвард (трафик VM из dockurr/windows)
+iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A FORWARD -o "$IFACE" -j ACCEPT
+iptables -A FORWARD -i "$ETH" ! -o "$ETH" -j ACCEPT      # входящие с хоста (RDP и т.п.) к VM
+# VM -> eth0 и туннель -> VM (новые) -> DROP (policy)
+
+iptables -t nat -A POSTROUTING -o "$IFACE" -j MASQUERADE
+
+# --- firewall (IPv6): только lo и туннель ------------------------------------
+ip6tables -F; ip6tables -X
+ip6tables -P INPUT DROP
+ip6tables -P OUTPUT DROP
+ip6tables -P FORWARD DROP
+ip6tables -A INPUT  -i lo -j ACCEPT
+ip6tables -A OUTPUT -o lo -j ACCEPT
+ip6tables -A INPUT  -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+ip6tables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+ip6tables -A OUTPUT -o "$IFACE" -j ACCEPT
+
+# --- policy routing (второй уровень kill-switch) ------------------------------
+# main table: default via eth0 остаётся (его ищет dockurr), но в него ничего не попадает:
+#  100: main без default-маршрутов (локальные сети, мост VM, /32 до сервера)
+#  200: таблица туннеля (default dev $IFACE)
+#  300: unreachable — если туннель упал, интернета нет вообще
+ip route replace "$EP_IP/32" via "$GW" dev "$ETH"
+for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do   # ответы на проброшенные порты
+  ip route replace "$net" via "$GW" dev "$ETH" 2>/dev/null || true
+done
+for prio in 100 200 300; do ip rule del priority "$prio" 2>/dev/null || true; done
+ip rule add priority 100 lookup main suppress_prefixlength 0
+ip rule add priority 200 lookup "$RT_TABLE"
+ip rule add priority 300 unreachable
+
+# --- поднять туннель ----------------------------------------------------------
+SB_PID=""
+
+tunnel_up() {
+  case "$PROTO" in
+    awg)
+      awg-quick down "$CONF" >/dev/null 2>&1 || true
+      awg-quick up "$CONF" || return 1
+      ;;
+    vless)
+      if [ -n "$SB_PID" ]; then kill "$SB_PID" 2>/dev/null || true; wait "$SB_PID" 2>/dev/null || true; fi
+      sing-box run -c "$CONF" &
+      SB_PID=$!
+      local i
+      for i in $(seq 1 20); do
+        ip link show "$IFACE" >/dev/null 2>&1 && break
+        kill -0 "$SB_PID" 2>/dev/null || return 1
+        sleep 0.5
+      done
+      ip link show "$IFACE" >/dev/null 2>&1 || return 1
+      ;;
+  esac
+  ip route replace default dev "$IFACE" table "$RT_TABLE"
+}
+
+tunnel_down() {
+  case "$PROTO" in
+    awg)   awg-quick down "$CONF" || true ;;
+    vless) [ -z "$SB_PID" ] || kill "$SB_PID" 2>/dev/null || true ;;
+  esac
+}
+
+tunnel_up || die "не удалось поднять туннель ($PROTO)"
+
+: > /etc/resolv.conf
+IFS=',' read -ra dns_list <<< "$DNS_SERVERS"
+for d in "${dns_list[@]}"; do
+  d="${d// /}"
+  [[ "$d" =~ ^[0-9]+(\.[0-9]+){3}$ ]] && echo "nameserver $d" >> /etc/resolv.conf
+done
+[ -s /etc/resolv.conf ] || echo "nameserver 1.1.1.1" > /etc/resolv.conf
+log "resolv.conf: $(tr '\n' ' ' < /etc/resolv.conf)"
+log "tunnel up ($IFACE)"
+
+trap 'log "stopping"; tunnel_down; exit 0' TERM INT
+
+# Сторож: если туннель пропал — поднимаем заново в том же namespace
+# (перезапуск контейнера сломал бы сеть у windows, см. README).
+while true; do
+  sleep 15 & wait $!
+  if ! ip link show "$IFACE" >/dev/null 2>&1 \
+     || { [ "$PROTO" = vless ] && ! kill -0 "$SB_PID" 2>/dev/null; }; then
+    log "туннель $IFACE пропал, переподнимаю"
+    tunnel_up || log "не удалось, повтор через 15с"
+  fi
+done

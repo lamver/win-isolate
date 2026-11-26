@@ -1,8 +1,13 @@
-# AmneziaWG gateway: userspace amneziawg-go + awg/awg-quick.
-# Модуль ядра в WSL2/Docker Desktop недоступен, поэтому используется userspace-реализация.
+# VPN-шлюз с kill-switch. Протокол выбирается при запуске (GW_PROTOCOL):
+#   awg   — AmneziaWG: userspace amneziawg-go + awg/awg-quick
+#   vless — VLESS: sing-box в режиме TUN
+# Модуль ядра AmneziaWG в WSL2/Docker Desktop недоступен, поэтому amneziawg-go.
 
 ARG GO_VERSION=1.25
 ARG ALPINE_VERSION=3.22
+ARG SINGBOX_VERSION=latest
+
+FROM ghcr.io/sagernet/sing-box:${SINGBOX_VERSION} AS singbox
 
 FROM golang:${GO_VERSION}-alpine AS build
 RUN apk add --no-cache git make bash build-base linux-headers
@@ -21,13 +26,14 @@ RUN git clone --depth 1 -b "${AWG_TOOLS_REF}" https://github.com/amnezia-vpn/amn
       WITH_WGQUICK=yes WITH_SYSTEMDUNITS=no WITH_BASHCOMPLETION=no
 
 FROM alpine:${ALPINE_VERSION}
-RUN apk add --no-cache bash iproute2 iptables ip6tables bind-tools
+RUN apk add --no-cache bash iproute2 iptables ip6tables bind-tools jq curl ca-certificates
 COPY --from=build /out/usr/bin/ /usr/bin/
-COPY entrypoint.sh healthcheck.sh /usr/local/bin/
+COPY --from=singbox /usr/local/bin/sing-box /usr/bin/sing-box
+COPY entrypoint.sh healthcheck.sh vless-config.sh /usr/local/bin/
 # на случай, если файлы сохранены в Windows с CRLF
-RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh /usr/local/bin/healthcheck.sh \
- && chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/healthcheck.sh
+RUN cd /usr/local/bin && sed -i 's/\r$//' entrypoint.sh healthcheck.sh vless-config.sh \
+ && chmod +x entrypoint.sh healthcheck.sh vless-config.sh
 
 ENV WG_QUICK_USERSPACE_IMPLEMENTATION=amneziawg-go
-HEALTHCHECK --interval=30s --timeout=15s --start-period=20s --retries=3 CMD ["/usr/local/bin/healthcheck.sh"]
+HEALTHCHECK --interval=30s --timeout=20s --start-period=20s --retries=3 CMD ["/usr/local/bin/healthcheck.sh"]
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

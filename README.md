@@ -1,6 +1,6 @@
 # win-isolate
 
-Windows 11 в Docker ([dockurr/windows](https://github.com/dockur/windows)), который выходит в интернет **только** через туннель AmneziaWG. Если туннель не поднят или упал, интернета у Windows нет вообще: трафик не уходит в обход VPN.
+Windows 11 в Docker ([dockurr/windows](https://github.com/dockur/windows)), который выходит в интернет **только** через VPN-туннель: **AmneziaWG** или **VLESS**. Если туннель не поднят или упал, интернета у Windows нет вообще: трафик не уходит в обход VPN.
 
 ## Как это устроено
 
@@ -8,44 +8,47 @@ Windows 11 в Docker ([dockurr/windows](https://github.com/dockur/windows)), к�
  хост (Docker Desktop)
    │  :8006 (веб-консоль), :3390 (RDP)
    ▼
- ┌─────────────── сетевой namespace awg-gw ───────────────┐
- │  awg-gw:  amneziawg-go ── awg0 ══ UDP ══► VPN-сервер   │
- │            kill-switch (iptables + policy routing)     │
- │                                                        │
- │  windows: QEMU ── мост/tap ── VM Windows 11            │
- └────────────────────────────────────────────────────────┘
+ ┌──────────────── сетевой namespace vpn-gw ────────────────┐
+ │  vpn-gw:  awg:   amneziawg-go ── awg0 ══ UDP ══► сервер  │
+ │           vless: sing-box ───── tun0 ══ TCP ══► сервер   │
+ │           kill-switch (iptables + policy routing)        │
+ │                                                          │
+ │  windows: QEMU ── мост/tap ── VM Windows 11              │
+ └──────────────────────────────────────────────────────────┘
 ```
 
-- **`awg-gw`** собирает [amneziawg-go](https://github.com/amnezia-vpn/amneziawg-go) и [amneziawg-tools](https://github.com/amnezia-vpn/amneziawg-tools) из исходников. Модуля ядра AmneziaWG в WSL2 нет, поэтому туннель работает в userspace.
-- **`windows`** подключён к сети шлюза через `network_mode: service:awg-gw` и стартует только после того, как шлюз стал healthy, то есть прошёл handshake с сервером.
-- Порты публикуются на `awg-gw`: так устроен `network_mode: service:`.
+- **`vpn-gw`** — один образ на оба протокола, нужный выбирается переменной `GW_PROTOCOL`:
+  - `awg`: [amneziawg-go](https://github.com/amnezia-vpn/amneziawg-go) и [amneziawg-tools](https://github.com/amnezia-vpn/amneziawg-tools) собираются из исходников. Модуля ядра AmneziaWG в WSL2 нет, поэтому туннель работает в userspace.
+  - `vless`: [sing-box](https://github.com/SagerNet/sing-box) в режиме TUN, бинарник берётся из официального образа.
+- **`windows`** подключён к сети шлюза через `network_mode: service:vpn-gw` и стартует только после того, как шлюз стал healthy, то есть туннель реально работает.
+- Порты публикуются на `vpn-gw`: так устроен `network_mode: service:`.
 
 ### Kill-switch
 
-Включается **до** подъёма туннеля, см. [awg-gw/entrypoint.sh](awg-gw/entrypoint.sh).
+Включается **до** подъёма туннеля, см. [gateway/entrypoint.sh](gateway/entrypoint.sh). Ниже `tun` — это `awg0` или `tun0` в зависимости от протокола.
 
 **Файрвол (iptables):**
 
 | Направление | Разрешено | Остальное |
 |---|---|---|
-| OUTPUT через `eth0` | только UDP до Endpoint сервера и ответы на входящие | DROP |
-| OUTPUT через `awg0`, `lo`, мост VM | да | — |
+| OUTPUT через `eth0` | только до IP:порта VPN-сервера (UDP для awg, TCP для vless) и ответы на входящие | DROP |
+| OUTPUT через `tun`, `lo`, мост VM | да | — |
 | OUTPUT на `127.0.0.11` (встроенный DNS Docker) | нет, иначе DNS утекает мимо туннеля | DROP |
-| FORWARD (трафик VM) | в `awg0`, входящие с хоста к VM, ответы | DROP |
+| FORWARD (трафик VM) | в `tun`, входящие с хоста к VM, ответы | DROP |
 | INPUT из `awg0` (новые соединения) | нет, RDP через VPN не торчит | DROP |
-| IPv6 | только `lo` и `awg0` | DROP |
+| IPv6 | только `lo` и `tun` | DROP |
 
 **Маршрутизация (второй уровень):**
 
 ```
-100: lookup main suppress_prefixlength 0   # локальные сети, мост VM, /32 до Endpoint
-200: lookup 51820                          # default dev awg0
-300: unreachable                           # awg0 нет -> интернета нет
+100: lookup main suppress_prefixlength 0   # локальные сети, мост VM, /32 до сервера
+200: lookup 51820                          # default dev awg0 / tun0
+300: unreachable                           # туннеля нет -> интернета нет
 ```
 
 Маршрут по умолчанию через `eth0` в основной таблице остаётся, потому что dockurr ищет по нему сетевой интерфейс. Но из-за правила `suppress_prefixlength 0` обычный трафик до него не доходит.
 
-**DNS:** `/etc/resolv.conf` перезаписывается серверами из строки `DNS =` конфига или из `AWG_DNS`. Запросы к ним идут через туннель. Если не задано ни то, ни другое, используется `1.1.1.1`.
+**DNS:** `/etc/resolv.conf` перезаписывается серверами из `GW_DNS`, для awg — из строки `DNS =` конфига. Если не задано ни то, ни другое, используется `1.1.1.1`. Запросы к ним идут через туннель.
 
 ## Требования
 
@@ -73,23 +76,54 @@ docker compose version
 
 ## Подготовка
 
-1. Скопируй шаблон настроек:
+1. Скопируй шаблон настроек и создай папку для конфигов:
 
    ```powershell
    Copy-Item .env.example .env
    ```
 
-2. Экспортируй конфиг AmneziaWG в нативном формате, то есть `.conf` с параметрами `Jc`, `Jmin`, `Jmax`, `S1`, `S2`, `H1`–`H4`. Положи его сюда:
-
-   ```
-   ./amnezia/awg0.conf
+   ```powershell
+   New-Item -ItemType Directory -Force config
    ```
 
-   - Endpoint может быть IP или доменом. Домен резолвится один раз при старте, до включения блокировки.
-   - Поддерживается один `[Peer]` и Endpoint по IPv4.
-   - Строки `DNS =` и `Table =` скрипт обрабатывает сам, менять их не нужно.
+2. Выбери протокол в `.env` (`GW_PROTOCOL`) и добавь его настройки, как описано ниже.
 
-3. Заполни `.env`: пути к ISO, диску VM и общей папке, порты, ресурсы VM. Полный список в разделе «Настройки».
+3. Заполни остальное в `.env`: пути к ISO, диску VM и общей папке, порты, ресурсы VM. Полный список в разделе «Настройки».
+
+### AmneziaWG (`GW_PROTOCOL=awg`)
+
+Экспортируй конфиг AmneziaWG в нативном формате, то есть `.conf` с параметрами `Jc`, `Jmin`, `Jmax`, `S1`, `S2`, `H1`–`H4`. Положи его в `config/awg0.conf`.
+
+- Endpoint может быть IP или доменом. Домен резолвится один раз при старте, до включения блокировки.
+- Поддерживается один `[Peer]` и Endpoint по IPv4.
+- Строки `DNS =` и `Table =` скрипт обрабатывает сам, менять их не нужно.
+
+### VLESS (`GW_PROTOCOL=vless`)
+
+Вставь ссылку в `.env`. Её обязательно нужно взять в **одинарные кавычки**, иначе `#` и `&` в ней сломают разбор:
+
+```
+GW_PROTOCOL=vless
+VLESS_URI='vless://uuid@server.example.com:443?type=tcp&security=reality&pbk=...&sid=...&sni=...&fp=chrome&flow=xtls-rprx-vision#name'
+```
+
+Что поддерживается в ссылке:
+
+| Параметр | Значения |
+|---|---|
+| `type` | `tcp` (`raw`), `ws`, `grpc`, `httpupgrade` |
+| `security` | `none`, `tls`, `reality` (с `pbk`, `sid`) |
+| прочее | `flow`, `sni`, `fp`, `alpn`, `host`, `path`, `serviceName` |
+
+- **Не поддерживаются:** транспорт `xhttp`/`splithttp` (он есть только в Xray), `tcp` с `headerType=http` и IPv6-адрес сервера.
+- По UDP (DNS, QUIC) трафик идёт через VLESS UDP. Сервер должен его поддерживать, в Xray это работает по умолчанию.
+
+Если ссылки не хватает, можно положить свой конфиг sing-box в `config/sing-box.json`, а `VLESS_URI` оставить пустым. Требования к нему:
+
+- ровно один inbound типа `tun`;
+- хотя бы один outbound `vless`, сервер берётся из первого.
+
+Скрипт сам подменит адрес сервера на IP и выключит у TUN `auto_route`, `auto_redirect` и `strict_route`: маршрутизацией занимается kill-switch.
 
 ## Запуск
 
@@ -97,37 +131,45 @@ docker compose version
 docker compose up -d --build
 ```
 
-Первая сборка `awg-gw` клонирует репозитории с GitHub. Для этого у хоста должен быть доступ к интернету.
+Первая сборка `vpn-gw` клонирует репозитории с GitHub и скачивает образ sing-box. Для этого у хоста должен быть доступ к интернету.
 
 - Веб-консоль: http://localhost:8006
 - RDP: `localhost:3390`
 
-Логи и статус шлюза:
+Логи шлюза:
 
 ```powershell
-docker logs awg-gw
+docker logs vpn-gw
 ```
 
+Статус туннеля AmneziaWG:
+
 ```powershell
-docker exec awg-gw awg show
+docker exec vpn-gw awg show
 ```
 
 ## Проверка, что нет утечек
 
 1. Внутри Windows открой сайт, который показывает внешний IP, и убедись, что там IP VPN-сервера.
-2. Проверь DNS-утечки на любом сервисе проверки DNS leak: там должны быть только DNS из конфига.
-3. Убей туннель и убедись, что интернет в Windows пропал:
+2. Проверь DNS-утечки на любом сервисе проверки DNS leak: там должны быть только DNS через туннель.
+3. Убей туннель и убедись, что интернет в Windows пропал. Через ~15 секунд сторож в `entrypoint.sh` поднимет его заново.
+
+   AmneziaWG:
 
    ```powershell
-   docker exec awg-gw sh -c "pkill amneziawg-go; ip link del awg0"
+   docker exec vpn-gw sh -c "pkill amneziawg-go; ip link del awg0"
    ```
 
-   Через ~15 секунд сторож в `entrypoint.sh` поднимет туннель заново.
+   VLESS:
+
+   ```powershell
+   docker exec vpn-gw pkill sing-box
+   ```
 
 Проверка из самого шлюза:
 
 ```powershell
-docker exec awg-gw wget -qO- https://ifconfig.me
+docker exec vpn-gw curl -s https://ifconfig.me
 ```
 
 ## Настройки
@@ -137,11 +179,16 @@ docker exec awg-gw wget -qO- https://ifconfig.me
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | **Шлюз** | | |
-| `AWG_CONF_FILE` | `./amnezia/awg0.conf` | путь к конфигу AmneziaWG на хосте |
-| `AWG_DNS` | из `DNS =` конфига, иначе `1.1.1.1` | DNS через туннель, через запятую, только IPv4 |
-| `AWG_GO_REF` | `master` | ветка или тег amneziawg-go для сборки |
-| `AWG_TOOLS_REF` | `master` | ветка или тег amneziawg-tools для сборки |
-| `GO_VERSION` | `1.25` | версия Go для сборки |
+| `GW_PROTOCOL` | `awg` | `awg` или `vless` |
+| `CONFIG_DIR` | `./config` | папка с конфигами на хосте (`awg0.conf`, `sing-box.json`) |
+| `VLESS_URI` | пусто | ссылка `vless://...` в одинарных кавычках |
+| `GW_DNS` | для awg из `DNS =` конфига, иначе `1.1.1.1` | DNS через туннель, через запятую, только IPv4 |
+| `SINGBOX_LOG_LEVEL` | `warn` | уровень логов sing-box |
+| **Сборка шлюза** | | |
+| `AWG_GO_REF` | `master` | ветка или тег amneziawg-go |
+| `AWG_TOOLS_REF` | `master` | ветка или тег amneziawg-tools |
+| `SINGBOX_VERSION` | `latest` | тег образа `ghcr.io/sagernet/sing-box` |
+| `GO_VERSION` | `1.25` | версия Go |
 | `ALPINE_VERSION` | `3.22` | базовый образ шлюза |
 | **Порты на хосте** | | |
 | `WEB_PORT` | `8006` | веб-консоль |
@@ -160,32 +207,35 @@ docker exec awg-gw wget -qO- https://ifconfig.me
 
 `COMMAND` (команды, которые выполняются после установки Windows) остался в compose: из-за кавычек и обратных слэшей его неудобно держать в `.env`.
 
-Когда всё заработает, лучше закрепить `AWG_GO_REF` и `AWG_TOOLS_REF` на конкретные теги, чтобы сборка была воспроизводимой. После смены build-аргументов пересобери шлюз:
+Когда всё заработает, лучше закрепить `AWG_GO_REF`, `AWG_TOOLS_REF` и `SINGBOX_VERSION` на конкретные теги, чтобы сборка была воспроизводимой. После смены build-аргументов пересобери шлюз:
 
 ```powershell
-docker compose build awg-gw
+docker compose build vpn-gw
 ```
+
+После смены протокола или конфига перезапусти оба контейнера, см. ниже.
 
 ## Ограничения и подводные камни
 
-- **Перезапускай оба контейнера вместе.** Если `awg-gw` перезапустится отдельно, у него будет новый сетевой namespace. Windows останется в старом и потеряет сеть: утечки не будет, но и интернета тоже. Опция `restart: true` в `depends_on` срабатывает только при командах compose.
+- **Перезапускай оба контейнера вместе.** Если `vpn-gw` перезапустится отдельно, у него будет новый сетевой namespace. Windows останется в старом и потеряет сеть: утечки не будет, но и интернета тоже. Опция `restart: true` в `depends_on` срабатывает только при командах compose.
 
   ```powershell
-  docker compose restart awg-gw windows
+  docker compose up -d --force-recreate vpn-gw windows
   ```
 
-- Если падает только процесс amneziawg-go, контейнер не перезапускается: сторож переподнимает туннель в том же namespace.
+- Если падает только процесс amneziawg-go или sing-box, контейнер не перезапускается: сторож переподнимает туннель в том же namespace.
 - Доступа из Windows в локальную сеть и к хосту (`host.docker.internal`) нет: новые соединения через `eth0` запрещены. Если он нужен, добавь в `entrypoint.sh` правило `iptables -A OUTPUT -o "$ETH" -d <сеть> -j ACCEPT` и аналогичное для FORWARD.
-- IPv6 внутри туннеля для VM не натится, поэтому у Windows только IPv4.
+- IPv6 через туннель для VM не натится, поэтому у Windows только IPv4.
 
 ## Файлы
 
 ```
-.env.example              шаблон настроек (скопировать в .env)
-.env                      твои настройки (в git не попадает)
-docker-compose.yaml       сервисы awg-gw и windows
-awg-gw/Dockerfile         сборка amneziawg-go + awg-tools
-awg-gw/entrypoint.sh      kill-switch, маршрутизация, подъём туннеля, сторож
-awg-gw/healthcheck.sh     healthy = handshake за последние ~3 минуты
-amnezia/awg0.conf         конфиг AmneziaWG (добавить самому, не коммитить)
+.env.example               шаблон настроек (скопировать в .env)
+.env                       твои настройки (в git не попадает)
+docker-compose.yaml        сервисы vpn-gw и windows
+gateway/Dockerfile         сборка amneziawg-go + awg-tools, sing-box
+gateway/entrypoint.sh      kill-switch, маршрутизация, подъём туннеля, сторож
+gateway/vless-config.sh    разбор vless:// и генерация конфига sing-box
+gateway/healthcheck.sh     awg: свежий handshake; vless: HTTP-запрос через tun0
+config/                    awg0.conf / sing-box.json (добавить самому, в git не попадает)
 ```

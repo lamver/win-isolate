@@ -1,17 +1,19 @@
 # Настраиваемые значения вынесены в .env (см. README, раздел «Настройки»).
 services:
-  # Шлюз AmneziaWG с kill-switch: владеет сетевым namespace,
-  # windows подключается к нему через network_mode и в интернет выходит только через awg0.
-  awg-gw:
+  # VPN-шлюз с kill-switch: владеет сетевым namespace,
+  # windows подключается к нему через network_mode и в интернет выходит только через туннель.
+  # Протокол: GW_PROTOCOL=awg (AmneziaWG) или vless (sing-box).
+  vpn-gw:
     build:
-      context: ./awg-gw
+      context: ./gateway
       args:
         AWG_GO_REF: ${AWG_GO_REF:-master}
         AWG_TOOLS_REF: ${AWG_TOOLS_REF:-master}
+        SINGBOX_VERSION: ${SINGBOX_VERSION:-latest}
         GO_VERSION: ${GO_VERSION:-1.25}
         ALPINE_VERSION: ${ALPINE_VERSION:-3.22}
-    image: local/awg-gw
-    container_name: awg-gw
+    image: local/vpn-gw
+    container_name: vpn-gw
     cap_add:
       - NET_ADMIN
     devices:
@@ -19,10 +21,12 @@ services:
     sysctls:
       - net.ipv4.ip_forward=1
     environment:
-      AWG_CONFIG: /config/awg0.conf
-      AWG_DNS: ${AWG_DNS:-}
+      GW_PROTOCOL: ${GW_PROTOCOL:-awg}
+      GW_DNS: ${GW_DNS:-}
+      VLESS_URI: ${VLESS_URI:-}
+      SINGBOX_LOG_LEVEL: ${SINGBOX_LOG_LEVEL:-warn}
     volumes:
-      - ${AWG_CONF_FILE:-./amnezia/awg0.conf}:/config/awg0.conf:ro
+      - ${CONFIG_DIR:-./config}:/config:ro
     # порты публикуются на шлюзе, т.к. windows живёт в его сети
     ports:
       - ${WEB_PORT:-8006}:8006
@@ -33,9 +37,9 @@ services:
   windows:
     image: dockurr/windows
     container_name: windows
-    network_mode: "service:awg-gw"
+    network_mode: "service:vpn-gw"
     depends_on:
-      awg-gw:
+      vpn-gw:
         condition: service_healthy
         restart: true
     environment:

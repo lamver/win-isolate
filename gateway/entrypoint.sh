@@ -112,22 +112,24 @@ case "$PROTO" in
 esac
 log "protocol: $PROTO, endpoint: ${EP_HOST} -> $EP_IP:$EP_PORT/$EP_PROTO"
 
-# --- входящий RDP из VPN (VPN_INBOUND_RDP) ------------------------------------
+# --- входящие из VPN (VPN_INBOUND_RDP, VPN_INBOUND_SSH) ----------------------
 # Подсеть VPN (TUN_NET) маршрутизируется в туннель всегда — иначе адреса вида
 # 10.8.1.x ушли бы в маршрут 10.0.0.0/8 via eth0 (см. policy routing ниже).
 TUN_NET=""
 if [ "$PROTO" = awg ] && [ -n "${AWG_ADDR:-}" ]; then
   TUN_NET="${VPN_INBOUND_SRC:-${AWG_ADDR%.*}.0/24}"
 fi
-case "${VPN_INBOUND_RDP:-off}" in
-  on|ON|true|1|yes) INBOUND_RDP=1 ;;
-  *)                INBOUND_RDP=0 ;;
-esac
+is_on() { case "${1:-off}" in on|ON|On|true|1|yes) return 0 ;; *) return 1 ;; esac; }
+
+# порты VM, открытые для подсети VPN: "proto:port"
+INBOUND=()
+is_on "${VPN_INBOUND_RDP:-}" && INBOUND+=(tcp:3389 udp:3389)
+is_on "${VPN_INBOUND_SSH:-}" && INBOUND+=(tcp:22)
 VM_IP="${VM_IP:-20.20.20.21}"
-if [ "$INBOUND_RDP" = 1 ]; then
-  [ "$PROTO" = awg ] || die "VPN_INBOUND_RDP работает только с GW_PROTOCOL=awg"
-  [ -n "$TUN_NET" ] || die "VPN_INBOUND_RDP: не найден Address в конфиге AmneziaWG"
-  log "входящий RDP из VPN: $TUN_NET -> $AWG_ADDR:3389 -> VM $VM_IP:3389"
+if [ "${#INBOUND[@]}" -gt 0 ]; then
+  [ "$PROTO" = awg ] || die "VPN_INBOUND_RDP/VPN_INBOUND_SSH работают только с GW_PROTOCOL=awg"
+  [ -n "$TUN_NET" ] || die "VPN_INBOUND_*: не найден Address в конфиге AmneziaWG"
+  log "входящие из VPN $TUN_NET -> $AWG_ADDR -> VM $VM_IP: ${INBOUND[*]}"
 fi
 
 # DNS: из GW_DNS, иначе из DNS= конфига AmneziaWG, иначе 1.1.1.1
@@ -146,7 +148,7 @@ iptables -P FORWARD DROP
 
 # Входящие: из туннеля AmneziaWG новые соединения не принимаем, остальное
 # (проброшенные с хоста порты) — да. Для sing-box tun0 — его собственный стек.
-if [ "$INBOUND_RDP" = 1 ]; then   # ping шлюза из VPN — для проверки связи
+if [ "${#INBOUND[@]}" -gt 0 ]; then   # ping шлюза из VPN — для проверки связи
   iptables -A INPUT -i "$IFACE" -s "$TUN_NET" -p icmp --icmp-type echo-request -j ACCEPT
 fi
 [ "$PROTO" = awg ] && iptables -A INPUT -i "$IFACE" -m conntrack --ctstate NEW,INVALID -j DROP
@@ -164,15 +166,14 @@ iptables -A OUTPUT ! -o "$ETH" -j ACCEPT                  # мост/tap к VM �
 iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 iptables -A FORWARD -o "$IFACE" -j ACCEPT
 iptables -A FORWARD -i "$ETH" ! -o "$ETH" -j ACCEPT      # входящие с хоста (RDP и т.п.) к VM
-if [ "$INBOUND_RDP" = 1 ]; then
-  # RDP из подсети VPN к VM: адрес шлюза в VPN:3389 -> VM:3389, больше ничего
-  for p in tcp udp; do
-    iptables -t nat -A PREROUTING -i "$IFACE" -s "$TUN_NET" -d "$AWG_ADDR" -p "$p" --dport 3389 \
-      -j DNAT --to-destination "$VM_IP:3389"
-    iptables -A FORWARD -i "$IFACE" -s "$TUN_NET" -d "$VM_IP" -p "$p" --dport 3389 \
-      -m conntrack --ctstate NEW -j ACCEPT
-  done
-fi
+# Из подсети VPN к VM: адрес шлюза в VPN:порт -> VM:порт, только перечисленные порты
+for pp in "${INBOUND[@]}"; do
+  p="${pp%%:*}"; port="${pp##*:}"
+  iptables -t nat -A PREROUTING -i "$IFACE" -s "$TUN_NET" -d "$AWG_ADDR" -p "$p" --dport "$port" \
+    -j DNAT --to-destination "$VM_IP:$port"
+  iptables -A FORWARD -i "$IFACE" -s "$TUN_NET" -d "$VM_IP" -p "$p" --dport "$port" \
+    -m conntrack --ctstate NEW -j ACCEPT
+done
 # VM -> eth0 и туннель -> VM (прочие новые) -> DROP (policy)
 
 iptables -t nat -A POSTROUTING -o "$IFACE" -j MASQUERADE

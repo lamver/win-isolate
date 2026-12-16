@@ -135,6 +135,7 @@ docker compose up -d --build
 
 - Веб-консоль: http://localhost:8006
 - RDP: `localhost:3390`
+- SSH: `ssh -p 2222 Docker@localhost`, см. раздел «Удалённый терминал (SSH)»
 
 Логи шлюза:
 
@@ -210,7 +211,7 @@ docker exec vpn-gw curl -s https://ifconfig.me
 | | |
 |---|---|
 | Кому разрешено | только адресам из `VPN_INBOUND_SRC`, по умолчанию `/24` от адреса шлюза (`10.8.1.0/24`) |
-| Что разрешено | только RDP (3389 TCP/UDP) и ping шлюза |
+| Что разрешено | только RDP (3389 TCP/UDP), SSH (22, если `VPN_INBOUND_SSH=on`) и ping шлюза |
 | Остальное из туннеля | по-прежнему DROP |
 | Исходящий трафик | не меняется: только через туннель |
 
@@ -219,6 +220,70 @@ docker exec vpn-gw curl -s https://ifconfig.me
 - `ping` не проходит: скорее всего, сервер не пропускает трафик между клиентами. Проверь на сервере, что форвардинг `wg0 → wg0` (у Amnezia интерфейс внутри Docker-контейнера сервера) разрешён.
 - `ping` проходит, а RDP нет: проверь IP виртуальной машины. dockurr по умолчанию даёт ей `20.20.20.21`, но в другой версии адрес может отличаться. Посмотри в логах `docker logs windows` и, если нужно, поправь `VM_IP` в `.env`.
 - Работает только с `GW_PROTOCOL=awg`. У VLESS нет адреса внутри VPN, на который можно подключиться.
+
+## Удалённый терминал (SSH)
+
+В Windows включается встроенный OpenSSH Server, оболочка по умолчанию — PowerShell. Подключаться можно с любого компьютера с `ssh`, в том числе с Мака.
+
+### Включить SSH в Windows
+
+**При новой установке** ничего делать не нужно. Папка [`oem/`](oem) монтируется в контейнер, и dockurr в конце установки запускает [`oem/install.bat`](oem/install.bat). Тот вызывает [`oem/ssh.ps1`](oem/ssh.ps1), который:
+
+- ставит OpenSSH Server: сначала как компонент Windows, а если не вышло (например, выключен Windows Update) — официальной сборкой [Win32-OpenSSH](https://github.com/PowerShell/Win32-OpenSSH) с GitHub;
+- включает автозапуск службы `sshd` и запускает её;
+- добавляет правило файрвола для порта 22;
+- делает PowerShell оболочкой по умолчанию.
+
+Лог работы скрипта: `C:\OEM\ssh.log` внутри Windows.
+
+**На уже установленной Windows** `install.bat` не запустится, скрипт нужно выполнить вручную. Положи `oem\ssh.ps1` в папку `DATA_DIR` на хосте. Внутри Windows она видна как сетевая папка `\\host.lan\Data`. Затем открой PowerShell **от администратора** и выполни:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File \\host.lan\Data\ssh.ps1
+```
+
+### Подключиться
+
+**С хоста или из локальной сети** — через порт `SSH_PORT` (по умолчанию 2222):
+
+```
+ssh -p 2222 Docker@localhost
+```
+
+С другой машины в локальной сети вместо `localhost` укажи IP хоста.
+
+**Через VPN, с Мака откуда угодно** — включи в `.env`:
+
+```
+VPN_INBOUND_SSH=on
+```
+
+Пересоздай контейнеры и подключайся к адресу Windows в VPN, как в разделе про RDP через VPN:
+
+```
+ssh Docker@10.8.1.8
+```
+
+### Вход по ключу (рекомендуется)
+
+Пароль `admin` для SSH особенно опасен: его подбирают автоматически. Лучше настроить вход по ключу, а вход по паролю выключить.
+
+1. На Маке создай ключ, если его ещё нет:
+   ```
+   ssh-keygen -t ed25519
+   ```
+2. Добавь содержимое `~/.ssh/id_ed25519.pub` в Windows. Пользователь `Docker` — администратор, поэтому ключи для него берутся из общего файла, а не из профиля пользователя. В PowerShell от администратора:
+   ```powershell
+   Add-Content -Path C:\ProgramData\ssh\administrators_authorized_keys -Value 'ssh-ed25519 AAAA... you@mac'
+   ```
+   ```powershell
+   icacls C:\ProgramData\ssh\administrators_authorized_keys /inheritance:r /grant "*S-1-5-32-544:F" /grant "SYSTEM:F"
+   ```
+   Без второй команды `sshd` проигнорирует файл: он требует, чтобы файл был доступен только администраторам и SYSTEM.
+3. Проверь, что вход по ключу работает. Затем выключи вход по паролю: в `C:\ProgramData\ssh\sshd_config` поставь `PasswordAuthentication no` и перезапусти службу:
+   ```powershell
+   Restart-Service sshd
+   ```
 
 ## Настройки
 
@@ -233,7 +298,8 @@ docker exec vpn-gw curl -s https://ifconfig.me
 | `GW_DNS` | для awg из `DNS =` конфига, иначе `1.1.1.1` | DNS через туннель, через запятую, только IPv4 |
 | `SINGBOX_LOG_LEVEL` | `warn` | уровень логов sing-box |
 | `VPN_INBOUND_RDP` | `off` | `on` разрешает RDP к Windows по её адресу в VPN, только для awg |
-| `VPN_INBOUND_SRC` | `/24` от `Address` | подсеть, из которой разрешён RDP через VPN |
+| `VPN_INBOUND_SRC` | `/24` от `Address` | подсеть, из которой разрешены RDP и SSH через VPN |
+| `VPN_INBOUND_SSH` | `off` | `on` разрешает SSH к Windows по её адресу в VPN, только для awg |
 | `VM_IP` | `20.20.20.21` | IP виртуальной машины внутри контейнера `windows` |
 | **Сборка шлюза** | | |
 | `AWG_GO_REF` | `master` | ветка или тег amneziawg-go |
@@ -244,6 +310,7 @@ docker exec vpn-gw curl -s https://ifconfig.me
 | **Порты на хосте** | | |
 | `WEB_PORT` | `8006` | веб-консоль |
 | `RDP_PORT` | `3390` | RDP (TCP и UDP) |
+| `SSH_PORT` | `2222` | SSH к Windows |
 | **Windows VM** | | |
 | `WIN_VERSION` | `11` | `VERSION` для dockurr/windows |
 | `RAM_SIZE` | `8G` | память VM |
@@ -288,5 +355,7 @@ gateway/Dockerfile         сборка amneziawg-go + awg-tools, sing-box
 gateway/entrypoint.sh      kill-switch, маршрутизация, подъём туннеля, сторож
 gateway/vless-config.sh    разбор vless:// и генерация конфига sing-box
 gateway/healthcheck.sh     awg: свежий handshake; vless: HTTP-запрос через tun0
+oem/install.bat            dockurr запускает его в конце установки Windows
+oem/ssh.ps1                включает OpenSSH Server в Windows
 config/                    awg0.conf / sing-box.json (добавить самому, в git не попадает)
 ```

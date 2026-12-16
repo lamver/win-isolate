@@ -26,6 +26,7 @@ services:
       VLESS_URI: ${VLESS_URI:-}
       SINGBOX_LOG_LEVEL: ${SINGBOX_LOG_LEVEL:-warn}
       VPN_INBOUND_RDP: ${VPN_INBOUND_RDP:-off}
+      VPN_INBOUND_SSH: ${VPN_INBOUND_SSH:-off}
       VPN_INBOUND_SRC: ${VPN_INBOUND_SRC:-}
       VM_IP: ${VM_IP:-20.20.20.21}
     volumes:
@@ -35,6 +36,7 @@ services:
       - ${WEB_PORT:-8006}:8006
       - ${RDP_PORT:-3390}:3389/tcp
       - ${RDP_PORT:-3390}:3389/udp
+      - ${SSH_PORT:-2222}:22
     restart: always
 
   windows:
@@ -60,6 +62,7 @@ services:
       - NET_ADMIN
     volumes:
       - ${STORAGE_DIR:-./windows}:/storage
+      - ./oem:/oem            # install.bat: включает OpenSSH при установке
       - ${DATA_DIR:?укажи DATA_DIR в .env}:/data
       - ${ISO_FILE:?укажи ISO_FILE в .env}:/custom.iso
     restart: always

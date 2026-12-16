@@ -25,6 +25,9 @@ services:
       GW_DNS: ${GW_DNS:-}
       VLESS_URI: ${VLESS_URI:-}
       SINGBOX_LOG_LEVEL: ${SINGBOX_LOG_LEVEL:-warn}
+      VPN_INBOUND_RDP: ${VPN_INBOUND_RDP:-off}
+      VPN_INBOUND_SRC: ${VPN_INBOUND_SRC:-}
+      VM_IP: ${VM_IP:-20.20.20.21}
     volumes:
       - ${CONFIG_DIR:-./config}:/config:ro
     # порты публикуются на шлюзе, т.к. windows живёт в его сети

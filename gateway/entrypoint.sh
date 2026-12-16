@@ -39,10 +39,13 @@ resolve4() { # resolve4 <host> -> IPv4
 case "$PROTO" in
   awg)
     SRC_CONF="${AWG_CONFIG:-$CONFIG_DIR/awg0.conf}"
+    [ -d "$SRC_CONF" ] && die "$SRC_CONF — папка, а не файл: Docker создал её, потому что конфига на хосте не было. Удали папку и положи awg0.conf"
     [ -r "$SRC_CONF" ] || die "конфиг $SRC_CONF не найден"
     IFACE=awg0
     CONF="$WORKDIR/$IFACE.conf"
     tr -d '\r' < "$SRC_CONF" > "$WORKDIR/src.conf"
+    BOM=$'\xef\xbb\xbf'
+    sed -i "1s/^$BOM//" "$WORKDIR/src.conf"   # BOM, если файл сохранён Блокнотом
 
     ENDPOINT="$(getval endpoint "$WORKDIR/src.conf")"
     [ -n "$ENDPOINT" ] || die "в конфиге нет Endpoint"
@@ -52,6 +55,9 @@ case "$PROTO" in
     EP_IP="$(resolve4 "$EP_HOST")"
     EP_PROTO=udp
     CONF_DNS="$(getval dns "$WORKDIR/src.conf")"
+    # адрес шлюза внутри VPN (первый IPv4 из Address = 10.8.1.8/32, ...)
+    AWG_ADDR="$(getval address "$WORKDIR/src.conf" | tr ',' '\n' \
+                | grep -E '^[0-9]+(\.[0-9]+){3}' | head -n1 | cut -d/ -f1 || true)"
 
     # Рабочая копия: без DNS (resolvconf в контейнере нет), Endpoint уже IP,
     # Table = off — маршрутизацию настраиваем сами (см. ниже).
@@ -106,6 +112,24 @@ case "$PROTO" in
 esac
 log "protocol: $PROTO, endpoint: ${EP_HOST} -> $EP_IP:$EP_PORT/$EP_PROTO"
 
+# --- входящий RDP из VPN (VPN_INBOUND_RDP) ------------------------------------
+# Подсеть VPN (TUN_NET) маршрутизируется в туннель всегда — иначе адреса вида
+# 10.8.1.x ушли бы в маршрут 10.0.0.0/8 via eth0 (см. policy routing ниже).
+TUN_NET=""
+if [ "$PROTO" = awg ] && [ -n "${AWG_ADDR:-}" ]; then
+  TUN_NET="${VPN_INBOUND_SRC:-${AWG_ADDR%.*}.0/24}"
+fi
+case "${VPN_INBOUND_RDP:-off}" in
+  on|ON|true|1|yes) INBOUND_RDP=1 ;;
+  *)                INBOUND_RDP=0 ;;
+esac
+VM_IP="${VM_IP:-20.20.20.21}"
+if [ "$INBOUND_RDP" = 1 ]; then
+  [ "$PROTO" = awg ] || die "VPN_INBOUND_RDP работает только с GW_PROTOCOL=awg"
+  [ -n "$TUN_NET" ] || die "VPN_INBOUND_RDP: не найден Address в конфиге AmneziaWG"
+  log "входящий RDP из VPN: $TUN_NET -> $AWG_ADDR:3389 -> VM $VM_IP:3389"
+fi
+
 # DNS: из GW_DNS, иначе из DNS= конфига AmneziaWG, иначе 1.1.1.1
 DNS_SERVERS="${GW_DNS:-${CONF_DNS:-1.1.1.1}}"
 
@@ -122,6 +146,9 @@ iptables -P FORWARD DROP
 
 # Входящие: из туннеля AmneziaWG новые соединения не принимаем, остальное
 # (проброшенные с хоста порты) — да. Для sing-box tun0 — его собственный стек.
+if [ "$INBOUND_RDP" = 1 ]; then   # ping шлюза из VPN — для проверки связи
+  iptables -A INPUT -i "$IFACE" -s "$TUN_NET" -p icmp --icmp-type echo-request -j ACCEPT
+fi
 [ "$PROTO" = awg ] && iptables -A INPUT -i "$IFACE" -m conntrack --ctstate NEW,INVALID -j DROP
 
 # Исходящие из самого namespace (процессы контейнеров windows и vpn-gw)
@@ -137,7 +164,16 @@ iptables -A OUTPUT ! -o "$ETH" -j ACCEPT                  # мост/tap к VM �
 iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 iptables -A FORWARD -o "$IFACE" -j ACCEPT
 iptables -A FORWARD -i "$ETH" ! -o "$ETH" -j ACCEPT      # входящие с хоста (RDP и т.п.) к VM
-# VM -> eth0 и туннель -> VM (новые) -> DROP (policy)
+if [ "$INBOUND_RDP" = 1 ]; then
+  # RDP из подсети VPN к VM: адрес шлюза в VPN:3389 -> VM:3389, больше ничего
+  for p in tcp udp; do
+    iptables -t nat -A PREROUTING -i "$IFACE" -s "$TUN_NET" -d "$AWG_ADDR" -p "$p" --dport 3389 \
+      -j DNAT --to-destination "$VM_IP:3389"
+    iptables -A FORWARD -i "$IFACE" -s "$TUN_NET" -d "$VM_IP" -p "$p" --dport 3389 \
+      -m conntrack --ctstate NEW -j ACCEPT
+  done
+fi
+# VM -> eth0 и туннель -> VM (прочие новые) -> DROP (policy)
 
 iptables -t nat -A POSTROUTING -o "$IFACE" -j MASQUERADE
 
@@ -189,6 +225,7 @@ tunnel_up() {
       ;;
   esac
   ip route replace default dev "$IFACE" table "$RT_TABLE"
+  [ -z "$TUN_NET" ] || ip route replace "$TUN_NET" dev "$IFACE"   # подсеть VPN — в туннель
 }
 
 tunnel_down() {

@@ -1,6 +1,7 @@
 # VPN-шлюз с kill-switch. Протокол выбирается при запуске (GW_PROTOCOL):
 #   awg   — AmneziaWG: userspace amneziawg-go + awg/awg-quick
 #   vless — VLESS: sing-box в режиме TUN
+#   cascade — AmneziaWG, а внутри него VLESS
 # Модуль ядра AmneziaWG в WSL2/Docker Desktop недоступен, поэтому amneziawg-go.
 
 ARG GO_VERSION=1.25

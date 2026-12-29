@@ -7,3 +7,10 @@ config/
 # диск VM и образы
 windows/
 *.iso
+
+# рабочие копии конфигов и прокси (ключи, логины и пароли)
+runtime/
+sing-box*.json
+
+# общая папка с Windows (DATA_DIR=./data)
+data/

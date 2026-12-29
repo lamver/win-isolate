@@ -2,7 +2,7 @@
 services:
   # VPN-шлюз с kill-switch: владеет сетевым namespace,
   # windows подключается к нему через network_mode и в интернет выходит только через туннель.
-  # Протокол: GW_PROTOCOL=awg (AmneziaWG) или vless (sing-box).
+  # Протокол: GW_PROTOCOL=awg (AmneziaWG), vless (sing-box) или cascade (AmneziaWG -> VLESS).
   vpn-gw:
     build:
       context: ./gateway

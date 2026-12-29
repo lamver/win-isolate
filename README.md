@@ -1,6 +1,6 @@
 # win-isolate
 
-Windows 11 в Docker ([dockurr/windows](https://github.com/dockur/windows)), который выходит в интернет **только** через VPN-туннель: **AmneziaWG** или **VLESS**. Если туннель не поднят или упал, интернета у Windows нет вообще: трафик не уходит в обход VPN.
+Windows 11 в Docker ([dockurr/windows](https://github.com/dockur/windows)), который выходит в интернет **только** через VPN-туннель: **AmneziaWG**, **VLESS** или **каскад** из них. Если туннель не поднят или упал, интернета у Windows нет вообще: трафик не уходит в обход VPN.
 
 ## Как это устроено
 
@@ -11,15 +11,17 @@ Windows 11 в Docker ([dockurr/windows](https://github.com/dockur/windows)), к�
  ┌──────────────── сетевой namespace vpn-gw ────────────────┐
  │  vpn-gw:  awg:   amneziawg-go ── awg0 ══ UDP ══► сервер  │
  │           vless: sing-box ───── tun0 ══ TCP ══► сервер   │
+ │           cascade: VLESS внутри AmneziaWG (hop1)         │
  │           kill-switch (iptables + policy routing)        │
  │                                                          │
  │  windows: QEMU ── мост/tap ── VM Windows 11              │
  └──────────────────────────────────────────────────────────┘
 ```
 
-- **`vpn-gw`** — один образ на оба протокола, нужный выбирается переменной `GW_PROTOCOL`:
+- **`vpn-gw`** — один образ на все протоколы, нужный выбирается переменной `GW_PROTOCOL`:
   - `awg`: [amneziawg-go](https://github.com/amnezia-vpn/amneziawg-go) и [amneziawg-tools](https://github.com/amnezia-vpn/amneziawg-tools) собираются из исходников. Модуля ядра AmneziaWG в WSL2 нет, поэтому туннель работает в userspace.
   - `vless`: [sing-box](https://github.com/SagerNet/sing-box) в режиме TUN, бинарник берётся из официального образа.
+  - `cascade`: AmneziaWG до первого сервера, внутри него VLESS до второго.
 - **`windows`** подключён к сети шлюза через `network_mode: service:vpn-gw` и стартует только после того, как шлюз стал healthy, то есть туннель реально работает.
 - Порты публикуются на `vpn-gw`: так устроен `network_mode: service:`.
 
@@ -31,7 +33,7 @@ Windows 11 в Docker ([dockurr/windows](https://github.com/dockur/windows)), к�
 
 | Направление | Разрешено | Остальное |
 |---|---|---|
-| OUTPUT через `eth0` | только до IP:порта VPN-сервера (UDP для awg, TCP для vless) и ответы на входящие | DROP |
+| OUTPUT через `eth0` | только до IP:порта VPN-сервера (UDP для awg, TCP для vless; в каскаде — только до первого хопа) и ответы на входящие | DROP |
 | OUTPUT через `tun`, `lo`, мост VM | да | — |
 | OUTPUT на `127.0.0.11` (встроенный DNS Docker) | нет, иначе DNS утекает мимо туннеля | DROP |
 | FORWARD (трафик VM) | в `tun`, входящие с хоста к VM, ответы | DROP |
@@ -124,6 +126,33 @@ VLESS_URI='vless://uuid@server.example.com:443?type=tcp&security=reality&pbk=...
 - хотя бы один outbound `vless`, сервер берётся из первого.
 
 Скрипт сам подменит адрес сервера на IP и выключит у TUN `auto_route`, `auto_redirect` и `strict_route`: маршрутизацией занимается kill-switch.
+
+### Каскад AmneziaWG → VLESS (`GW_PROTOCOL=cascade`)
+
+```
+ Windows ─► tun0 (VLESS) ─► hop1 (AmneziaWG) ─► сервер 1 ─► VLESS-сервер ─► интернет
+```
+
+Провайдер видит только первый сервер, VLESS-сервер видит адрес первого сервера, а не твой. Сайты видят IP VLESS-сервера.
+
+1. Положи конфиг первого хопа в `config/hop1.conf`: обычный `.conf` AmneziaWG, как для `awg`. Подойдёт и Cloudflare WARP, если его конфиг в этом формате.
+2. В `.env` укажи режим и ссылку второго хопа:
+   ```
+   GW_PROTOCOL=cascade
+   VLESS_URI='vless://...'
+   ```
+   Вместо ссылки можно использовать `config/sing-box.json`, как в режиме `vless`.
+
+- **Серверы должны быть разными.** Если у хопов один IP, шлюз остановится с ошибкой.
+- `DNS =` из `hop1.conf` не используется. DNS задаётся в `GW_DNS`, по умолчанию `1.1.1.1`, запросы идут через оба хопа.
+- `VPN_INBOUND_RDP` и `VPN_INBOUND_SSH` в каскаде не работают.
+- Если первый хоп упал, VLESS напрямую не пойдёт: интернета не будет.
+
+Если шлюз `unhealthy`, посмотри, какой хоп не отвечает:
+
+```powershell
+docker inspect --format "{{json .State.Health}}" vpn-gw
+```
 
 ## Запуск
 
@@ -292,9 +321,9 @@ ssh Docker@10.8.1.8
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | **Шлюз** | | |
-| `GW_PROTOCOL` | `awg` | `awg` или `vless` |
-| `CONFIG_DIR` | `./config` | папка с конфигами на хосте (`awg0.conf`, `sing-box.json`) |
-| `VLESS_URI` | пусто | ссылка `vless://...` в одинарных кавычках |
+| `GW_PROTOCOL` | `awg` | `awg`, `vless` или `cascade` |
+| `CONFIG_DIR` | `./config` | папка с конфигами на хосте (`awg0.conf`, `hop1.conf`, `sing-box.json`) |
+| `VLESS_URI` | пусто | ссылка `vless://...` в одинарных кавычках, для `vless` и `cascade` |
 | `GW_DNS` | для awg из `DNS =` конфига, иначе `1.1.1.1` | DNS через туннель, через запятую, только IPv4 |
 | `SINGBOX_LOG_LEVEL` | `warn` | уровень логов sing-box |
 | `VPN_INBOUND_RDP` | `off` | `on` разрешает RDP к Windows по её адресу в VPN, только для awg |
@@ -354,8 +383,8 @@ docker-compose.yaml        сервисы vpn-gw и windows
 gateway/Dockerfile         сборка amneziawg-go + awg-tools, sing-box
 gateway/entrypoint.sh      kill-switch, маршрутизация, подъём туннеля, сторож
 gateway/vless-config.sh    разбор vless:// и генерация конфига sing-box
-gateway/healthcheck.sh     awg: свежий handshake; vless: HTTP-запрос через tun0
+gateway/healthcheck.sh     awg: свежий handshake; vless и cascade: HTTP-запрос через tun0
 oem/install.bat            dockurr запускает его в конце установки Windows
 oem/ssh.ps1                включает OpenSSH Server в Windows
-config/                    awg0.conf / sing-box.json (добавить самому, в git не попадает)
+config/                    awg0.conf / hop1.conf / sing-box.json (добавить самому, в git не попадает)
 ```

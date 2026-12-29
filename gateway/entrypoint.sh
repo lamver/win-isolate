@@ -7,9 +7,14 @@
 # GW_PROTOCOL=awg   — AmneziaWG, конфиг /config/awg0.conf, интерфейс awg0
 # GW_PROTOCOL=vless — VLESS через sing-box (TUN), ссылка в VLESS_URI
 #                     или свой конфиг /config/sing-box.json, интерфейс tun0
+# GW_PROTOCOL=cascade — AmneziaWG (/config/hop1.conf, интерфейс hop1), внутри него
+#                     VLESS (настройки как у vless); трафик VM идёт через оба хопа
 set -euo pipefail
 
 PROTO="${GW_PROTOCOL:-awg}"
+CASCADE=""
+HOP1_IF=hop1
+if [ "$PROTO" = cascade ]; then CASCADE=1; PROTO=vless; fi   # второй хоп — обычный vless
 CONFIG_DIR="${CONFIG_DIR:-/config}"
 WORKDIR=/run/gw
 RT_TABLE=51820
@@ -103,14 +108,55 @@ case "$PROTO" in
       ' "$CUSTOM" > "$CONF"
       log "vless: свой конфиг $CUSTOM"
     else
-      die "для GW_PROTOCOL=vless задай VLESS_URI или положи $CUSTOM"
+      die "для GW_PROTOCOL=${GW_PROTOCOL} задай VLESS_URI или положи $CUSTOM"
+    fi
+    if [ -n "$CASCADE" ]; then   # соединение с VLESS-сервером — только через первый хоп
+      jq --arg dev "$HOP1_IF" '
+        (.outbounds | map(.type == "vless") | index(true)) as $i
+        | .outbounds[$i].bind_interface = $dev
+      ' "$CONF" > "$CONF.tmp"
+      mv "$CONF.tmp" "$CONF"
     fi
     sing-box check -c "$CONF" || die "sing-box check: конфиг невалиден"
     ;;
 
-  *) die "неизвестный GW_PROTOCOL=$PROTO (нужен awg или vless)" ;;
+  *) die "неизвестный GW_PROTOCOL=$PROTO (нужен awg, vless или cascade)" ;;
 esac
-log "protocol: $PROTO, endpoint: ${EP_HOST} -> $EP_IP:$EP_PORT/$EP_PROTO"
+log "protocol: ${GW_PROTOCOL:-awg}, endpoint: ${EP_HOST} -> $EP_IP:$EP_PORT/$EP_PROTO"
+
+# --- каскад: первый хоп AmneziaWG (hop1.conf) ----------------------------------
+if [ -n "$CASCADE" ]; then
+  HOP1_SRC="$CONFIG_DIR/hop1.conf"
+  HOP1_CONF="$WORKDIR/$HOP1_IF.conf"
+  [ -f "$HOP1_SRC" ] && [ -r "$HOP1_SRC" ] || die "для GW_PROTOCOL=cascade нужен файл $HOP1_SRC (конфиг AmneziaWG первого хопа)"
+  tr -d '\r' < "$HOP1_SRC" > "$WORKDIR/src.conf"
+  BOM=$'\xef\xbb\xbf'
+  sed -i "1s/^$BOM//" "$WORKDIR/src.conf"
+
+  ENDPOINT="$(getval endpoint "$WORKDIR/src.conf")"
+  [ -n "$ENDPOINT" ] || die "в hop1.conf нет Endpoint"
+  HOP1_EP_PORT="${ENDPOINT##*:}"
+  [[ "$HOP1_EP_PORT" =~ ^[0-9]+$ ]] || die "не удалось разобрать порт Endpoint в hop1.conf: $ENDPOINT"
+  HOP1_EP_IP="$(resolve4 "${ENDPOINT%:*}")"
+  # Маршрут к VLESS-серверу ведёт в hop1; при общем IP туда же ушли бы и пакеты самого hop1.
+  [ "$HOP1_EP_IP" != "$EP_IP" ] || die "оба хопа каскада на одном сервере ($EP_IP): нужны разные"
+  # только IPv4: IPv6 через первый хоп не используется
+  HOP1_ADDR="$(sed -n 's/^[ \t]*[Aa]ddress[ \t]*=//p' "$WORKDIR/src.conf" | tr ',' '\n' | tr -d ' \t' \
+                | grep -E '^[0-9]+(\.[0-9]+){3}(/[0-9]+)?$' | paste -sd, - || true)"
+  [ -n "$HOP1_ADDR" ] || die "в hop1.conf нет IPv4 в Address"
+  HOP1_MTU="$(getval mtu "$WORKDIR/src.conf")"
+
+  awk -v ep="$HOP1_EP_IP:$HOP1_EP_PORT" -v addr="$HOP1_ADDR" -v mtu="${HOP1_MTU:-1280}" '
+    { kk=$0; sub(/=.*/,"",kk); gsub(/[ \t]/,"",kk); kk=tolower(kk) }
+    kk=="dns" || kk=="table" || kk=="address" || kk=="mtu" { next }
+    kk=="endpoint"     { print "Endpoint = " ep; next }
+    kk=="allowedips"   { print "AllowedIPs = 0.0.0.0/0"; next }
+    { print }
+    kk=="[interface]"  { print "Table = off"; print "Address = " addr; print "MTU = " mtu }
+  ' "$WORKDIR/src.conf" > "$HOP1_CONF"
+  rm -f "$WORKDIR/src.conf"
+  log "каскад: AmneziaWG $HOP1_EP_IP:$HOP1_EP_PORT/udp -> VLESS $EP_IP:$EP_PORT/$EP_PROTO"
+fi
 
 # --- входящие из VPN (VPN_INBOUND_RDP, VPN_INBOUND_SSH) ----------------------
 # Подсеть VPN (TUN_NET) маршрутизируется в туннель всегда — иначе адреса вида
@@ -158,7 +204,16 @@ iptables -A OUTPUT -o lo -d 127.0.0.11 -j DROP          # встроенный D
 iptables -A OUTPUT -o lo -j ACCEPT
 iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 iptables -A OUTPUT -o "$IFACE" -j ACCEPT
-iptables -A OUTPUT -o "$ETH" -d "$EP_IP" -p "$EP_PROTO" --dport "$EP_PORT" -j ACCEPT
+if [ -n "$CASCADE" ]; then
+  # наружу — только первый хоп; внутри него — только соединение с VLESS-сервером
+  iptables -A OUTPUT -o "$ETH" -d "$HOP1_EP_IP" -p udp --dport "$HOP1_EP_PORT" -j ACCEPT
+  iptables -A OUTPUT -o "$HOP1_IF" -d "$EP_IP" -p "$EP_PROTO" --dport "$EP_PORT" -j ACCEPT
+  iptables -A OUTPUT -o "$HOP1_IF" -j DROP
+  iptables -A FORWARD -o "$HOP1_IF" -j DROP
+  iptables -A INPUT -i "$HOP1_IF" -m conntrack --ctstate NEW,INVALID -j DROP
+else
+  iptables -A OUTPUT -o "$ETH" -d "$EP_IP" -p "$EP_PROTO" --dport "$EP_PORT" -j ACCEPT
+fi
 iptables -A OUTPUT ! -o "$ETH" -j ACCEPT                  # мост/tap к VM внутри контейнера windows
 # всё прочее через eth0 -> DROP (policy)
 
@@ -194,7 +249,13 @@ ip6tables -A OUTPUT -o "$IFACE" -j ACCEPT
 #  100: main без default-маршрутов (локальные сети, мост VM, /32 до сервера)
 #  200: таблица туннеля (default dev $IFACE)
 #  300: unreachable — если туннель упал, интернета нет вообще
-ip route replace "$EP_IP/32" via "$GW" dev "$ETH"
+if [ -n "$CASCADE" ]; then
+  ip route replace "$HOP1_EP_IP/32" via "$GW" dev "$ETH"
+  # запасной маршрут: пока hop1 не поднят, VLESS-сервер недоступен (а не через eth0/tun0)
+  ip route replace unreachable "$EP_IP/32" metric 9999
+else
+  ip route replace "$EP_IP/32" via "$GW" dev "$ETH"
+fi
 for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do   # ответы на проброшенные порты
   ip route replace "$net" via "$GW" dev "$ETH" 2>/dev/null || true
 done
@@ -213,6 +274,11 @@ tunnel_up() {
       awg-quick up "$CONF" || return 1
       ;;
     vless)
+      if [ -n "$CASCADE" ]; then
+        awg-quick down "$HOP1_CONF" >/dev/null 2>&1 || true
+        awg-quick up "$HOP1_CONF" || { log "не поднялся первый хоп (hop1.conf)"; return 1; }
+        ip route replace "$EP_IP/32" dev "$HOP1_IF" || return 1
+      fi
       if [ -n "$SB_PID" ]; then kill "$SB_PID" 2>/dev/null || true; wait "$SB_PID" 2>/dev/null || true; fi
       sing-box run -c "$CONF" &
       SB_PID=$!
@@ -232,11 +298,14 @@ tunnel_up() {
 tunnel_down() {
   case "$PROTO" in
     awg)   awg-quick down "$CONF" || true ;;
-    vless) [ -z "$SB_PID" ] || kill "$SB_PID" 2>/dev/null || true ;;
+    vless)
+      [ -z "$SB_PID" ] || kill "$SB_PID" 2>/dev/null || true
+      [ -z "$CASCADE" ] || awg-quick down "$HOP1_CONF" || true
+      ;;
   esac
 }
 
-tunnel_up || die "не удалось поднять туннель ($PROTO)"
+tunnel_up || die "не удалось поднять туннель (${GW_PROTOCOL:-awg})"
 
 : > /etc/resolv.conf
 IFS=',' read -ra dns_list <<< "$DNS_SERVERS"
@@ -255,8 +324,9 @@ trap 'log "stopping"; tunnel_down; exit 0' TERM INT
 while true; do
   sleep 15 & wait $!
   if ! ip link show "$IFACE" >/dev/null 2>&1 \
-     || { [ "$PROTO" = vless ] && ! kill -0 "$SB_PID" 2>/dev/null; }; then
-    log "туннель $IFACE пропал, переподнимаю"
+     || { [ "$PROTO" = vless ] && ! kill -0 "$SB_PID" 2>/dev/null; } \
+     || { [ -n "$CASCADE" ] && ! ip link show "$HOP1_IF" >/dev/null 2>&1; }; then
+    log "туннель пропал, переподнимаю"
     tunnel_up || log "не удалось, повтор через 15с"
   fi
 done
